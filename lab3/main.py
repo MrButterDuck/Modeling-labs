@@ -200,7 +200,6 @@ def compute_tsdf(vertices, faces, grid=256, truncation=5.0):
     trunc = np.float32(truncation * voxel_size)
     tris = vertices[faces].astype(np.float32)
     tsdf, weights = _compute_tsdf_kernel(tris, bb_min, voxel_size, trunc, grid)
-    # воксели с нулевым весом (не покрытые ни одним треугольником) оставляем +1
     return tsdf, bb_min, voxel_size
 
 
