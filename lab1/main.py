@@ -3,12 +3,10 @@ import numpy as np
 import glob
 import os
 
-
-
-CHESSBOARD_SIZE = (9, 6)      # количество внутренних углов
-SQUARE_SIZE = 25.0            # размер клетки в мм 
-IMAGES_PATH = "./calibration_images/*.jpg"   # путь к фото
-OUTPUT_FILE = "camera_params.npz"           # файл для сохранения результатов
+CHESSBOARD_SIZE = (9, 6)
+SQUARE_SIZE = 25.0
+IMAGES_PATH = "./calibration_images/*.jpg"
+OUTPUT_FILE = "camera_params.npz"
 
 # Координаты углов в системе шахматной доски (Z=0, плоская доска)
 # Например: (0,0,0), (25,0,0), (50,0,0) ... в мм
@@ -55,7 +53,7 @@ for fname in images:
         out_path = f"./calibration_debug/{os.path.basename(fname)}"
         cv2.imwrite(out_path, vis)
     else:
-        print(f"  ❌ {os.path.basename(fname)} — доска не найдена (измени ракурс/освещение)")
+        print(f"{os.path.basename(fname)} — доска не найдена (измени ракурс/освещение)")
 
 print(f"\nУспешно обработано: {successful}/{len(images)} фото")
 
@@ -94,8 +92,6 @@ print(f"\nСредняя ошибка репроекции: {mean_error:.4f} п�
 
 
 
-
-# Пример коррекции дисторсии
 sample_img = cv2.imread(images[0])
 undistorted = cv2.undistort(sample_img, camera_matrix, dist_coeffs)
 

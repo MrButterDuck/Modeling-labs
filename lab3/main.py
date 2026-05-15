@@ -1,171 +1,260 @@
 import re
-import trimesh
 import numpy as np
-from skimage import measure
-from scipy.spatial import cKDTree
-
-VOXEL_RESOLUTION = 256
+from skimage.measure import marching_cubes
+from numba import njit, prange
 
 
-class Vertex:
-    def __init__(self, x, y, z):
-        self.x = x
-        self.y = y
-        self.z = z
+def parse_x(path):
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+
+    transform = np.eye(4)
+
+    m = re.search(r"FrameTransformMatrix\s*\{([^}]*)\}", text, re.S)
+    if m:
+        nums = list(map(float, re.findall(r"[-+]?\d*\.?\d+", m.group(1))))
+        transform = np.array(nums[:16]).reshape(4, 4).T
+
+    mesh = re.search(r"Mesh\s+\w+\s*\{(.*?)\}", text, re.S).group(1)
+
+    nums = re.findall(r"[-+]?\d*\.?\d+", mesh)
+    nums = list(map(float, nums))
+
+    i = 0
+
+    n_verts = int(nums[i])
+    i += 1
+
+    verts = np.array(nums[i:i + n_verts * 3]).reshape(-1, 3)
+    i += n_verts * 3
+
+    n_faces = int(nums[i])
+    i += 1
+
+    faces = []
+
+    for _ in range(n_faces):
+        count = int(nums[i])
+        i += 1
+
+        idx = list(map(int, nums[i:i + count]))
+        i += count
+
+        if count == 3:
+            faces.append(idx)
+
+        elif count == 4:
+            faces += [
+                [idx[0], idx[1], idx[2]],
+                [idx[0], idx[2], idx[3]]
+            ]
+
+    return verts, np.array(faces), transform
 
 
-class Triangle:
-    def __init__(self, a, b, c):
-        self.i = [a, b, c]
+def apply_transform(vertices, matrix):
+    v = np.c_[vertices, np.ones(len(vertices))]
+    v = (matrix @ v.T).T
+    return v[:, :3] / v[:, 3:4]
 
 
-class Mesh:
-    def __init__(self):
-        self.Vertices = []
-        self.Triangles = []
-        self.TextureCoordinates = []
+@njit(cache=True)
+def _norm3(v):
+    return np.sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2])
 
 
-def load_x_mesh(path):
-    print(f"Loading {path}")
-
-    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-        data = f.read()
-
-    print("Parsing FrameTransformMatrix")
-    matrix_match = re.search(r'FrameTransformMatrix\s*\{\s*([^\}]*)\}\s*', data, re.S)
-    matrix_numbers = re.findall(r'[-+]?\d*\.\d+|[-+]?\d+', matrix_match.group(1))
-    matrix = np.array(list(map(float, matrix_numbers[:16]))).reshape((4, 4)).T
-    print("Parsing mesh")
-    mesh_match = re.search(r'Mesh\s+[^\{]*\{', data)
-    mesh_start = mesh_match.end()
-    content = data[mesh_start:]
-    vertex_count = int(re.search(r'(\d+)\s*;', content).group(1))
-    print(f"Vertices count: {vertex_count}")
-    vertex_block_start = content.find(';') + 1
-    vertex_block = content[vertex_block_start:]
-    vertex_values = re.findall(r'[-+]?\d*\.\d+|[-+]?\d+', vertex_block)
-    vertices = []
-    idx = 0
-
-    for i in range(vertex_count):
-        x = float(vertex_values[idx])
-        y = float(vertex_values[idx + 1])
-        z = float(vertex_values[idx + 2])
-        v = np.array([x, y, z, 1.0])
-        vt = matrix @ v
-        vertices.append(vt[:3])
-        idx += 3
-        if i % 50000 == 0 and i != 0:
-            print(f"Processed vertices: {i}/{vertex_count}")
-
-    face_offset = idx
-    triangle_count = int(vertex_values[face_offset])
-    print(f"Triangles count: {triangle_count}")
-    triangles = []
-    ptr = face_offset + 1
-
-    for i in range(triangle_count):
-        ptr += 1
-        a = int(vertex_values[ptr])
-        b = int(vertex_values[ptr + 1])
-        c = int(vertex_values[ptr + 2])
-        triangles.append([a, b, c])
-        ptr += 3
-        if i % 100000 == 0 and i != 0:
-            print(f"Processed triangles: {i}/{triangle_count}")
-    print(f"Finished loading {path}")
-    return np.array(vertices), np.array(triangles)
+@njit(cache=True)
+def _dot3(a, b):
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
 
 
-def create_voxel_grid(vertices, resolution):
-    print("Creating voxel grid")
-    vmin = vertices.min(axis=0)
-    vmax = vertices.max(axis=0)
-    size = vmax - vmin
-    scale = (resolution - 1) / np.max(size)
-    normalized = (vertices - vmin) * scale
-    print(f"Voxel grid resolution: {resolution}^3")
-    return normalized, vmin, scale
+@njit(cache=True)
+def _cross3(a, b):
+    return np.array([
+        a[1]*b[2] - a[2]*b[1],
+        a[2]*b[0] - a[0]*b[2],
+        a[0]*b[1] - a[1]*b[0]
+    ], dtype=np.float32)
 
 
-def voxelize(vertices, resolution):
-    print("Voxelization started")
-    grid = np.zeros((resolution, resolution, resolution), dtype=np.float32)
-    points = np.round(vertices).astype(np.int32)
-    points = np.clip(points, 0, resolution - 1)
-    total = len(points)
+@njit(cache=True)
+def _point_triangle_distance(p, a, b, c):
+    ab = b - a
+    ac = c - a
+    ap = p - a
 
-    for i, p in enumerate(points):
-        grid[p[0], p[1], p[2]] = 1.0
+    d1 = _dot3(ab, ap)
+    d2 = _dot3(ac, ap)
+    if d1 <= 0.0 and d2 <= 0.0:
+        return _norm3(ap)
 
-        if i % 50000 == 0 and i != 0:
-            print(f"Voxelized points: {i}/{total}")
-    print("Voxelization finished")
-    return grid
+    bp = p - b
+    d3 = _dot3(ab, bp)
+    d4 = _dot3(ac, bp)
+    if d3 >= 0.0 and d4 <= d3:
+        return _norm3(bp)
+
+    cp = p - c
+    d5 = _dot3(ab, cp)
+    d6 = _dot3(ac, cp)
+    if d6 >= 0.0 and d5 <= d6:
+        return _norm3(cp)
+
+    vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 and d1 >= 0.0 and d3 <= 0.0:
+        v = d1 / (d1 - d3)
+        return _norm3(ap - ab * v)
+
+    vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 and d2 >= 0.0 and d6 <= 0.0:
+        w = d2 / (d2 - d6)
+        return _norm3(ap - ac * w)
+
+    va = d3 * d6 - d5 * d4
+    if va <= 0.0 and (d4 - d3) >= 0.0 and (d5 - d6) >= 0.0:
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return _norm3(p - b - (c - b) * w)
+
+    denom = 1.0 / (va + vb + vc)
+    v = vb * denom
+    w = vc * denom
+    proj = a + ab * v + ac * w
+    return _norm3(p - proj)
 
 
-def build_distance_field(grid):
-    print("Building distance field")
-    occupied = np.argwhere(grid > 0)
-    print(f"Occupied voxels: {len(occupied)}")
-    tree = cKDTree(occupied)
-    coords = np.indices(grid.shape).reshape(3, -1).T
-    print(f"Total voxels to process: {len(coords)}")
-    distances, _ = tree.query(coords)
-    field = distances.reshape(grid.shape)
-    print("Distance field completed")
-    return field
+@njit(cache=True, parallel=True)
+def _compute_tsdf_kernel(tris, bb_min, voxel_size, truncation, grid):
+    tsdf = np.ones((grid, grid, grid), dtype=np.float32)
+    weights = np.zeros((grid, grid, grid), dtype=np.float32)
+
+    for tri_id in prange(len(tris)):
+        a = tris[tri_id, 0]
+        b = tris[tri_id, 1]
+        c = tris[tri_id, 2]
+
+        ab = b - a
+        ac = c - a
+        normal = _cross3(ab, ac)
+        nlen = _norm3(normal)
+        if nlen < 1e-8:
+            continue
+        normal = normal / nlen
+
+        tri_min = np.array([
+            min(a[0], b[0], c[0]) - truncation,
+            min(a[1], b[1], c[1]) - truncation,
+            min(a[2], b[2], c[2]) - truncation,
+        ], dtype=np.float32)
+        tri_max = np.array([
+            max(a[0], b[0], c[0]) + truncation,
+            max(a[1], b[1], c[1]) + truncation,
+            max(a[2], b[2], c[2]) + truncation,
+        ], dtype=np.float32)
+
+        vi_min = max(0, int((tri_min[0] - bb_min[0]) / voxel_size))
+        vj_min = max(0, int((tri_min[1] - bb_min[1]) / voxel_size))
+        vk_min = max(0, int((tri_min[2] - bb_min[2]) / voxel_size))
+        vi_max = min(grid - 1, int((tri_max[0] - bb_min[0]) / voxel_size))
+        vj_max = min(grid - 1, int((tri_max[1] - bb_min[1]) / voxel_size))
+        vk_max = min(grid - 1, int((tri_max[2] - bb_min[2]) / voxel_size))
+
+        for i in range(vi_min, vi_max + 1):
+            for j in range(vj_min, vj_max + 1):
+                for k in range(vk_min, vk_max + 1):
+                    p = np.array([
+                        bb_min[0] + i * voxel_size,
+                        bb_min[1] + j * voxel_size,
+                        bb_min[2] + k * voxel_size,
+                    ], dtype=np.float32)
+
+                    d = _point_triangle_distance(p, a, b, c)
+                    if d > truncation:
+                        continue
+
+                    center = (a + b + c) / 3.0
+                    view_dir = p - center
+                    vlen = _norm3(view_dir)
+                    if vlen < 1e-8:
+                        continue
+                    view_dir = view_dir / vlen
+
+                    cos_angle = _dot3(normal, view_dir)
+                    sign = 1.0 if cos_angle > 0.0 else -1.0
+                    weight = abs(cos_angle)
+
+                    tsdf_value = d * sign / truncation
+
+                    old_tsdf = tsdf[i, j, k]
+                    old_weight = weights[i, j, k]
+                    new_weight = old_weight + weight
+                    tsdf[i, j, k] = (old_weight * old_tsdf + weight * tsdf_value) / (new_weight + 1e-8)
+                    weights[i, j, k] = new_weight
+
+    return tsdf, weights
 
 
-def reconstruct_mesh(field, level=1.5):
-    print("Running marching cubes")
-    verts, faces, normals, values = measure.marching_cubes(field, level=level)
-    print(f"Generated vertices: {len(verts)}")
-    print(f"Generated faces: {len(faces)}")
-    return verts, faces
+def compute_tsdf(vertices, faces, grid=256, truncation=5.0):
+    bb_min = vertices.min(axis=0).astype(np.float32)
+    bb_max = vertices.max(axis=0).astype(np.float32)
+    voxel_size = np.float32((bb_max - bb_min).max() / (grid - 1))
+    trunc = np.float32(truncation * voxel_size)
+    tris = vertices[faces].astype(np.float32)
+    tsdf, weights = _compute_tsdf_kernel(tris, bb_min, voxel_size, trunc, grid)
+    # воксели с нулевым весом (не покрытые ни одним треугольником) оставляем +1
+    return tsdf, bb_min, voxel_size
 
 
-def save_mesh(path, verts, faces):
-    print(f"Saving mesh to {path}")
-    mesh = Mesh()
-    for v in verts:
-        mesh.Vertices.append(Vertex(v[0], v[1], v[2]))
-    for f in faces:
-        mesh.Triangles.append(Triangle(f[0], f[1], f[2]))
-    with open(path, 'w') as f:
+def save_x(path, vertices, faces):
+    with open(path, "w") as f:
         f.write("xof 0302txt 0032\n")
         f.write("Header {\n1;\n0;\n1;\n}\n")
         f.write("Mesh Scene {\n")
-        f.write(f"{len(mesh.Vertices)};\n")
-        for i, v in enumerate(mesh.Vertices):
-            f.write(f"{v.x};{v.y};{v.z};,\n")
-            if i % 100000 == 0 and i != 0:
-                print(f"Saved vertices: {i}/{len(mesh.Vertices)}")
-        f.write(f"{len(mesh.Triangles)};\n")
-        for i, t in enumerate(mesh.Triangles):
-            f.write(f"3;{t.i[0]},{t.i[1]},{t.i[2]};,\n")
-            if i % 100000 == 0 and i != 0:
-                print(f"Saved triangles: {i}/{len(mesh.Triangles)}")
+
+        f.write(f"{len(vertices)};\n")
+
+        for v in vertices:
+            f.write(f"{v[0]};{v[1]};{v[2]};,\n")
+
+        f.write("\n")
+
+        f.write(f"{len(faces)};\n")
+
+        for tri in faces:
+            f.write(f"3;{tri[0]},{tri[1]},{tri[2]};,\n")
+
         f.write("}\n")
-    print("Mesh saved successfully")
 
 
-print("=== START ===")
-mesh1_vertices, mesh1_faces = load_x_mesh("for Students-01/teapot_1.x")
-mesh2_vertices, mesh2_faces = load_x_mesh("for Students-01/teapot_2.x")
-print("Combining meshes")
-all_vertices = np.vstack([mesh1_vertices, mesh2_vertices])
-normalized_vertices, vmin, scale = create_voxel_grid(
-    all_vertices,
-    VOXEL_RESOLUTION
-)
-voxel_grid = voxelize(normalized_vertices, VOXEL_RESOLUTION)
-distance_field = build_distance_field(voxel_grid)
-verts, faces = reconstruct_mesh(distance_field)
-print("Transforming vertices back")
-verts = verts / scale + vmin
-mesh_view = trimesh.Trimesh(vertices=verts, faces=faces)
-mesh_view.show()
-save_mesh("merged_mesh.x", verts, faces)
-print("=== DONE ===")
+
+def main():
+    mesh1_path = "for Students-01/teapot_1.x"
+    mesh2_path = "for Students-01/teapot_2.x"
+    output_path = "result.x"
+
+    v1, f1, t1 = parse_x(mesh1_path)
+    v2, f2, t2 = parse_x(mesh2_path)
+
+    v1 = apply_transform(v1, t1)
+    v2 = apply_transform(v2, t2)
+
+    vertices = np.vstack([v1, v2])
+
+    f2 += len(v1)
+
+    faces = np.vstack([f1, f2])
+
+    sdf, origin, voxel = compute_tsdf(vertices, faces, grid=512, truncation=4.0)
+
+    verts, faces_out, _, _ = marching_cubes(
+        sdf,
+        level=0,
+        spacing=(voxel, voxel, voxel)
+    )
+
+    verts += origin
+
+    save_x(output_path, verts, faces_out)
+
+
+if __name__ == "__main__":
+    main()
